@@ -1,0 +1,90 @@
+"""Standalone 24/7 background worker for SABARI MITRA Portal Monitor.
+
+Run independently of FastAPI reload or browser tabs:
+    .\\.venv\\Scripts\\python.exe -m backend.services.monitor_worker
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import time
+from datetime import datetime, timezone
+
+from backend.app.database import get_connection, init_db, utc_now_iso
+from backend.services.portal_monitor import (
+    PortalMonitorService,
+    acquire_worker_lock,
+    get_monitor_state_dict,
+    release_worker_lock,
+)
+
+_shutdown_requested = False
+
+
+def _handle_signal(_signum, _frame) -> None:
+    global _shutdown_requested
+    _shutdown_requested = True
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def run_worker_loop(poll_interval_seconds: int = 10) -> int:
+    """Main worker loop with graceful shutdown, restart recovery, and lock protection."""
+    init_db()
+    if not acquire_worker_lock():
+        print("Another SABARI MITRA monitor worker is already running. Exiting.")
+        return 1
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    service = PortalMonitorService()
+    try:
+        while not _shutdown_requested:
+            state = get_monitor_state_dict()
+            now = datetime.now(timezone.utc)
+
+            # Update heartbeat
+            with get_connection() as conn:
+                conn.execute(
+                    "UPDATE monitor_state SET worker_heartbeat_at = ? WHERE id = 1",
+                    (utc_now_iso(),),
+                )
+
+            if state["status"] == "RUNNING":
+                next_check = _parse_iso(state.get("next_check_at"))
+                if next_check is None or now >= next_check:
+                    service.run_single_check()
+
+            elif (
+                state["status"] == "LOGIN_PAGE_AVAILABLE"
+                and not state["notification_sent"]
+            ):
+                next_email = _parse_iso(state.get("notification_next_retry_at"))
+                if next_email is None or now >= next_email:
+                    service.attempt_pending_notification()
+
+            for _ in range(poll_interval_seconds):
+                if _shutdown_requested:
+                    break
+                time.sleep(1)
+    finally:
+        release_worker_lock(os.getpid())
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_worker_loop())
